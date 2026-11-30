@@ -14,11 +14,11 @@ import java.util.*;
 final class Camera2Source {
  interface Listener {void configured(int w,int h,int rotation,float fx,float fy,String label,float zoom);void ev(int lo,int hi,float step,int value);void failed(String message);}
  final Activity activity; final GLSurfaceView gl;final SurfaceTexture texture;final Listener listener;final HandlerThread thread;final Handler handler;
- CameraDevice device;CameraCaptureSession session;CaptureRequest.Builder request;Surface surface;CameraCharacteristics chars;boolean closed,stabilization;int ev;float zoom=1;Rect active,crop;Size size;
+ CameraDevice device;CameraCaptureSession session;CaptureRequest.Builder request;Surface surface;CameraCharacteristics chars;boolean closed,stabilization,optical;int ev;float zoom=1;Rect active,crop;Size size;
  Camera2Source(Activity a,GLSurfaceView g,SurfaceTexture t,Listener l){activity=a;gl=g;texture=t;listener=l;thread=new HandlerThread("Horizon-Camera2");thread.start();handler=new Handler(thread.getLooper());}
  static class Lens{String id;CameraCharacteristics c;float eq;Lens(String i,CameraCharacteristics cc,float e){id=i;c=cc;eq=e;}}
  float equivalent(CameraCharacteristics c){float[] f=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);SizeF s=c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);return f!=null&&f.length>0&&s!=null&&s.getWidth()>0?(float)(f[0]*43.27/Math.hypot(s.getWidth(),s.getHeight())):24;}
- void open(float desired,int quality,boolean eis){stabilization=eis;try{
+ void open(float desired,int quality,boolean eis,boolean ois){stabilization=eis;optical=ois;try{
    CameraManager manager=(CameraManager)activity.getSystemService(Context.CAMERA_SERVICE);List<Lens> lenses=new ArrayList<>();
    for(String id:manager.getCameraIdList()){CameraCharacteristics c=manager.getCameraCharacteristics(id);Integer face=c.get(CameraCharacteristics.LENS_FACING);if(face!=null&&face==CameraCharacteristics.LENS_FACING_BACK)lenses.add(new Lens(id,c,equivalent(c)));}
    if(lenses.isEmpty())throw new IllegalStateException("Nenhuma câmera traseira");
@@ -31,7 +31,9 @@ final class Camera2Source {
    float actual=direct?selected.eq/main.eq:zoom;String label=direct?String.format(Locale.US,"%.1f× lente",actual):String.format(Locale.US,"%.1f× API",actual);
    StreamConfigurationMap map=chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);if(map==null)throw new IllegalStateException("Sem configurações de captura");
    Size[] sizes=map.getOutputSizes(SurfaceTexture.class);int goal=quality==0?1280:quality==1?1920:3840;double cost=Double.MAX_VALUE;
-   for(Size s:sizes){if(s.getWidth()>goal||s.getHeight()>2160)continue;long duration=map.getOutputMinFrameDuration(SurfaceTexture.class,s);if(duration>45000000L)continue;double score=Math.abs(s.getWidth()-goal)+Math.abs(s.getWidth()/(double)s.getHeight()-16.0/9)*180;if(score<cost){cost=score;size=s;}}
+   // Prefer standard 16:9 streams and a sensor mode capable of 30fps.
+   for(Size s:sizes){if(s.getWidth()>goal||s.getHeight()>2160||Math.abs(s.getWidth()/(double)s.getHeight()-16.0/9)>.025)continue;long duration=map.getOutputMinFrameDuration(SurfaceTexture.class,s);if(duration>35000000L)continue;double score=Math.abs(s.getWidth()-goal);if(score<cost){cost=score;size=s;}}
+   if(size==null)for(Size s:sizes){if(s.getWidth()>goal||s.getHeight()>2160)continue;long duration=map.getOutputMinFrameDuration(SurfaceTexture.class,s);if(duration>35000000L)continue;double score=Math.abs(s.getWidth()-goal)+2000*Math.abs(s.getWidth()/(double)s.getHeight()-16.0/9);if(score<cost){cost=score;size=s;}}
    if(size==null)throw new IllegalStateException("Resolução indisponível");
    texture.setDefaultBufferSize(size.getWidth(),size.getHeight());surface=new Surface(texture);
    active=chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);if(active==null)active=new Rect(0,0,size.getWidth(),size.getHeight());crop=new Rect(active);
@@ -43,14 +45,25 @@ final class Camera2Source {
  void create(){try{request=device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);request.addTarget(surface);request.set(CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);request.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_ON);setIfAvailable(CaptureRequest.CONTROL_AF_MODE,CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
    Range<Integer>[] rates=chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);if(rates!=null&&rates.length>0){Range<Integer> best=rates[0];int score=9999;for(Range<Integer> rr:rates){int s=Math.abs(rr.getLower()-30)+3*Math.abs(rr.getUpper()-30);if(s<score){score=s;best=rr;}}request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,best);}
    applyZoom();applyStab();
+   if(Build.VERSION.SDK_INT>=28)setIfAvailable(CaptureRequest.DISTORTION_CORRECTION_MODE,CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES,CaptureRequest.DISTORTION_CORRECTION_MODE_FAST);
    device.createCaptureSession(Collections.singletonList(surface),new CameraCaptureSession.StateCallback(){public void onConfigured(CameraCaptureSession s){gl.queueEvent(()->{if(closed){s.close();return;}session=s;repeat();});}public void onConfigureFailed(CameraCaptureSession s){s.close();gl.queueEvent(()->fail("Configuração de captura indisponível"));}},handler);
  }catch(Exception e){fail("Sessão: "+e.getMessage());}}
  void fail(String msg){if(!closed)listener.failed(msg);}
  void setIfAvailable(CaptureRequest.Key<Integer> key,CameraCharacteristics.Key<int[]> options,int value){int[] values=chars.get(options);if(values!=null)for(int v:values)if(v==value){request.set(key,value);return;}}
  void applyZoom(){if(Build.VERSION.SDK_INT>=30&&chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)!=null){request.set(CaptureRequest.CONTROL_ZOOM_RATIO,zoom);crop=new Rect(active);}else{int w=(int)(active.width()/zoom),h=(int)(active.height()/zoom);crop=new Rect(active.centerX()-w/2,active.centerY()-h/2,active.centerX()+w/2,active.centerY()+h/2);request.set(CaptureRequest.SCALER_CROP_REGION,crop);}}
- void applyStab(){setIfAvailable(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,stabilization?1:0);setIfAvailable(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,stabilization?0:1);}
- void stabilize(boolean enabled){stabilization=enabled;if(request!=null){applyStab();repeat();}}
- void repeat(){if(closed||session==null||request==null)return;try{session.setRepeatingRequest(request.build(),null,handler);}catch(Exception e){notice("Controle indisponível");}}
+ void applyStab(){setIfAvailable(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,stabilization?1:0);setIfAvailable(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,(!stabilization&&optical)?1:0);}
+ void stabilize(boolean enabled,boolean ois){stabilization=enabled;optical=ois;if(request!=null){applyStab();repeat();}}
+ void repeat(){if(closed||session==null||request==null)return;try{session.setRepeatingRequest(request.build(),metadataCallback,handler);}catch(Exception e){notice("Controle indisponível");}}
+ // Only use metadata matched to this exact SurfaceTexture frame.
+ final long[] mt=new long[64], mo=new long[64];int metaHead=0;
+ final CameraCaptureSession.CaptureCallback metadataCallback=new CameraCaptureSession.CaptureCallback(){
+   @Override public void onCaptureCompleted(CameraCaptureSession session,CaptureRequest request,TotalCaptureResult result){
+     Long t=result.get(CaptureResult.SENSOR_TIMESTAMP), exposure=result.get(CaptureResult.SENSOR_EXPOSURE_TIME), skew=result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+     if(t==null||exposure==null)return;long delta=Math.min(25000000L,Math.max(0L,exposure/2+(skew==null?0L:skew/2)));
+     synchronized(Camera2Source.this){mt[metaHead]=t;mo[metaHead]=delta;metaHead=(metaHead+1)%mt.length;}
+   }
+ };
+ synchronized long exposureCenterOffset(long ts){if(ts<=0)return 0;for(int i=0;i<mt.length;i++)if(mt[i]==ts)return mo[i];return 0;}
  void reportEv(){Range<Integer> r=chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);Rational step=chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);listener.ev(r==null?0:r.getLower(),r==null?0:r.getUpper(),step==null?0:step.floatValue(),ev);}
  void setEv(int n){if(request==null)return;Range<Integer> r=chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);if(r==null)return;ev=r.clamp(n);request.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,ev);repeat();}
  void meter(float x,float y){if(request==null||session==null)return;try{
