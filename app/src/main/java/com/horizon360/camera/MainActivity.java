@@ -6,6 +6,8 @@ import android.content.*;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.*;
+import android.hardware.Camera;
+import android.graphics.Matrix;
 import android.media.*;
 import android.net.Uri;
 import android.opengl.*;
