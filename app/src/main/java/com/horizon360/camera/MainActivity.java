@@ -1,15 +1,117 @@
 package com.horizon360.camera;
-import android.app.*;import android.os.*;import android.hardware.*;import android.graphics.*;import android.view.*;import android.widget.*;import android.content.*;import android.provider.MediaStore;
+
+import android.app.Activity;
+import android.os.*;
+import android.content.*;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.*;
+import android.media.*;
+import android.net.Uri;
+import android.opengl.*;
+import android.provider.MediaStore;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
+import java.nio.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 public class MainActivity extends Activity implements SensorEventListener {
- android.hardware.Camera camera; TextureView preview; SensorManager sensors; float roll; boolean lock=true; TextView status; int cameraId=0;
- public void onCreate(Bundle b){super.onCreate(b); getWindow().addFlags(128); FrameLayout root=new FrameLayout(this);root.setBackgroundColor(0xff101114); preview=new TextureView(this);root.addView(preview,new FrameLayout.LayoutParams(-1,-1)); LinearLayout bar=new LinearLayout(this);bar.setOrientation(1);bar.setPadding(20,20,20,30);status=new TextView(this);status.setTextColor(-1);status.setText("HORIZON 360 • experimental");bar.addView(status);Button toggle=new Button(this);toggle.setText("Bloqueio 360°");toggle.setOnClickListener(v->{lock=!lock;update();});bar.addView(toggle);Button shot=new Button(this);shot.setText("Fotografar");shot.setOnClickListener(v->capture());bar.addView(shot);Button ai=new Button(this);ai.setText("AI Studio • instruções");ai.setOnClickListener(v->{String p="Melhore iluminação, cores, ruído e nitidez da fotografia sem alterar identidade, objetos ou geometria.";((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Horizon AI",p));Toast.makeText(this,"Instruções copiadas. Anexe a foto no ChatGPT.",1).show();});bar.addView(ai);FrameLayout.LayoutParams bp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM);root.addView(bar,bp);setContentView(root);sensors=(SensorManager)getSystemService(SENSOR_SERVICE);preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){public void onSurfaceTextureAvailable(SurfaceTexture s,int w,int h){open();}public void onSurfaceTextureSizeChanged(SurfaceTexture s,int w,int h){}public boolean onSurfaceTextureDestroyed(SurfaceTexture s){close();return true;}public void onSurfaceTextureUpdated(SurfaceTexture s){}});if(checkSelfPermission("android.permission.CAMERA")!=0)requestPermissions(new String[]{"android.permission.CAMERA"},1);}
- void open(){if(camera!=null||!preview.isAvailable()||checkSelfPermission("android.permission.CAMERA")!=0)return;try{camera=android.hardware.Camera.open(cameraId);camera.setDisplayOrientation(90);camera.setPreviewTexture(preview.getSurfaceTexture());camera.startPreview();}catch(Exception e){close();status.setText("Erro câmera: "+e.getMessage());}}
- void close(){if(camera!=null){camera.release();camera=null;}}
- public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);open();}
- protected void onResume(){super.onResume();Sensor s=sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);if(s!=null)sensors.registerListener(this,s,SensorManager.SENSOR_DELAY_GAME);open();}
- protected void onPause(){sensors.unregisterListener(this);close();super.onPause();}
- public void onSensorChanged(SensorEvent e){if(Math.hypot(e.values[0],e.values[1])>2){roll=(float)Math.toDegrees(Math.atan2(e.values[0],e.values[1]));update();}}
- public void onAccuracyChanged(Sensor s,int a){}
- void update(){preview.setRotation(lock?-roll:0);float w=preview.getWidth(),h=preview.getHeight();float scale=lock&&w>0&&h>0?(float)(Math.abs(Math.cos(Math.toRadians(roll)))+Math.max(w/h,h/w)*Math.abs(Math.sin(Math.toRadians(roll)))):1;preview.setScaleX(scale);preview.setScaleY(scale);status.setText("HORIZON 360 • "+(lock?"LOCK ":"OFF ")+Math.round(roll)+"°");}
- void capture(){if(camera==null)return;try{Bitmap b=preview.getBitmap();if(b==null)return;Matrix m=new Matrix();m.postRotate(lock?-roll:0);Bitmap rotated=Bitmap.createBitmap(b,0,0,b.getWidth(),b.getHeight(),m,true);ContentValues cv=new ContentValues();cv.put(MediaStore.Images.Media.DISPLAY_NAME,"Horizon_"+System.currentTimeMillis()+".jpg");cv.put(MediaStore.Images.Media.MIME_TYPE,"image/jpeg");android.net.Uri u=getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cv);try(java.io.OutputStream out=getContentResolver().openOutputStream(u)){rotated.compress(Bitmap.CompressFormat.JPEG,95,out);}Toast.makeText(this,"Foto de prévia salva",0).show();}catch(Exception e){status.setText(e.toString());}}
+    private GLSurfaceView gl;
+    private Engine engine;
+    private SensorManager sensors;
+    private TextView info, lockButton, modePhoto, modeVideo, record, gallery, clock;
+    private boolean video=false, recording=false;
+    private volatile boolean lock=true;
+    private volatile float roll=0;
+    private volatile Uri lastMedia;
+    private long began;
+    private final Handler handler=new Handler(Looper.getMainLooper());
+    private final Runnable tick=new Runnable(){public void run(){if(recording){long s=(SystemClock.elapsedRealtime()-began)/1000;clock.setText(String.format(Locale.US,"%02d:%02d",s/60,s%60));handler.postDelayed(this,250);}}};
+    int dp(float v){return (int)(getResources().getDisplayMetrics().density*v+.5f);}
+    GradientDrawable shape(int color,int radius,int border){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));if(border!=0)d.setStroke(dp(2),border);return d;}
+    TextView text(String s,int size,int color){TextView v=new TextView(this);v.setText(s);v.setTextSize(size);v.setTextColor(color);v.setGravity(Gravity.CENTER);return v;}
+    void toast(String s){runOnUiThread(()->Toast.makeText(this,s,Toast.LENGTH_SHORT).show());}
+    @Override public void onCreate(Bundle b){
+        super.onCreate(b);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setStatusBarColor(0xff0c0e11);getWindow().setNavigationBarColor(0xff0c0e11);
+        LinearLayout root=new LinearLayout(this);root.setOrientation(1);root.setBackgroundColor(0xff0c0e11);
+        root.setPadding(dp(14),dp(36),dp(14),dp(24));
+        LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title=text("HORIZON  /  360",17,-1);title.setTypeface(null,Typeface.BOLD);
+        top.addView(title,new LinearLayout.LayoutParams(0,dp(44),1));
+        lockButton=text("LOCK ON",12,0xff8ef0bb);lockButton.setBackground(shape(0xff20352d,18,0));
+        top.addView(lockButton,new LinearLayout.LayoutParams(dp(100),dp(40)));
+        lockButton.setOnClickListener(v->{if(recording){toast("Pare o vídeo para mudar o bloqueio");return;}lock=!lock;lockButton.setText(lock?"LOCK ON":"LOCK OFF");lockButton.setTextColor(lock?0xff8ef0bb:0xffffffff);gl.requestRender();});
+        root.addView(top);
+        info=text("HD  •  16:9  •  30 fps",12,0xffa1a9b4);root.addView(info,new LinearLayout.LayoutParams(-1,dp(36)));
+        FrameLayout area=new FrameLayout(this);root.addView(area,new LinearLayout.LayoutParams(-1,0,1));
+        gl=new GLSurfaceView(this);
+        gl.setEGLContextClientVersion(2);
+        gl.setEGLConfigChooser((egl,display)->{
+            int[] attrs={0x3024,8,0x3023,8,0x3022,8,0x3040,4,0x3033,4,0x3142,1,0x3038};
+            javax.microedition.khronos.egl.EGLConfig[] configs=new javax.microedition.khronos.egl.EGLConfig[1];int[] count=new int[1];
+            if(!egl.eglChooseConfig(display,attrs,configs,1,count)||count[0]==0)throw new IllegalArgumentException("Recordable EGL configuration unavailable");
+            return configs[0];
+        });
+        engine=new Engine();gl.setRenderer(engine);gl.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+        int width=getResources().getDisplayMetrics().widthPixels-dp(28);
+        FrameLayout.LayoutParams gp=new FrameLayout.LayoutParams(-1,width*9/16,Gravity.CENTER);area.addView(gl,gp);
+        View guide=new View(this);guide.setBackgroundColor(0x8894f0b9);
+        FrameLayout.LayoutParams line=new FrameLayout.LayoutParams(dp(48),dp(1),Gravity.CENTER);area.addView(guide,line);
+        clock=text("",14,0xffff6868);FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(-1,dp(32),Gravity.TOP);area.addView(clock,cp);
+        gl.setOnClickListener(v->gl.queueEvent(()->engine.focus()));
+        TextView hint=text("Gire o aparelho • o horizonte permanece fixo",12,0xffa1a9b4);root.addView(hint,new LinearLayout.LayoutParams(-1,dp(38)));
+        LinearLayout modes=new LinearLayout(this);modes.setGravity(Gravity.CENTER);
+        modePhoto=text("FOTO",14,0xff8ef0bb);modeVideo=text("VÍDEO",14,0xff9aa2ad);
+        modes.addView(modePhoto,new LinearLayout.LayoutParams(dp(100),dp(44)));modes.addView(modeVideo,new LinearLayout.LayoutParams(dp(100),dp(44)));
+        modePhoto.setOnClickListener(v->select(false));modeVideo.setOnClickListener(v->select(true));root.addView(modes);
+        LinearLayout controls=new LinearLayout(this);controls.setGravity(Gravity.CENTER);
+        gallery=text("GALERIA",11,-1);gallery.setBackground(shape(0xff252a32,14,0));gallery.setOnClickListener(v->openLast());
+        controls.addView(gallery,new LinearLayout.LayoutParams(dp(68),dp(52)));
+        FrameLayout center=new FrameLayout(this);controls.addView(center,new LinearLayout.LayoutParams(0,dp(94),1));
+        record=text("",16,-1);record.setBackground(shape(-1,48,0xff7b838c));center.addView(record,new FrameLayout.LayoutParams(dp(76),dp(76),Gravity.CENTER));record.setContentDescription("Capturar");record.setOnClickListener(v->capture());
+        TextView ai=text("AI STUDIO",11,-1);ai.setBackground(shape(0xff252a32,14,0));controls.addView(ai,new LinearLayout.LayoutParams(dp(68),dp(52)));ai.setOnClickListener(v->shareAI());root.addView(controls);
+        setContentView(root);sensors=(SensorManager)getSystemService(SENSOR_SERVICE);
+        if(checkSelfPermission("android.permission.CAMERA")!=0)requestPermissions(new String[]{"android.permission.CAMERA"},1);
+    }
+    void select(boolean v){if(recording)return;video=v;modePhoto.setTextColor(v?0xff9aa2ad:0xff8ef0bb);modeVideo.setTextColor(v?0xff8ef0bb:0xff9aa2ad);record.setBackground(shape(v?0xfff14949:0xffffffff,48,0xff7b838c));}
+    void capture(){if(checkSelfPermission("android.permission.CAMERA")!=0){requestPermissions(new String[]{"android.permission.CAMERA"},1);return;}if(!video){gl.queueEvent(()->{engine.photo=true;});gl.requestRender();return;}if(recording){recording=false;handler.removeCallbacks(tick);clock.setText("");record.setText("");gl.queueEvent(()->engine.stopVideo());}else{recording=true;began=SystemClock.elapsedRealtime();record.setText("■");handler.post(tick);gl.queueEvent(()->engine.startVideo());}gl.requestRender();}
+    void resetRecord(String error){runOnUiThread(()->{recording=false;handler.removeCallbacks(tick);clock.setText("");record.setText("");if(error!=null)toast(error);});}
+    void openLast(){try{Intent i=new Intent(Intent.ACTION_VIEW);if(lastMedia!=null){i.setDataAndType(lastMedia,getContentResolver().getType(lastMedia));i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);}else{i.setData(MediaStore.Images.Media.EXTERNAL_CONTENT_URI);}startActivity(i);}catch(Exception e){toast("Abra a galeria do aparelho.");}}
+    void shareAI(){String p="Realize um pós-processamento profissional com cores naturais, redução de ruído, nitidez e luz equilibrada. Preserve identidade, objetos e geometria.";if(lastMedia!=null&&"image/jpeg".equals(getContentResolver().getType(lastMedia))){Intent i=new Intent(Intent.ACTION_SEND);i.setType("image/jpeg");i.putExtra(Intent.EXTRA_STREAM,lastMedia);i.putExtra(Intent.EXTRA_TEXT,p);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);startActivity(Intent.createChooser(i,"Enviar foto para edição"));}else{((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Horizon AI",p));toast("Instruções copiadas; capture uma foto para compartilhar.");}}
+    @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(g.length>0&&g[0]==0){gl.queueEvent(()->engine.openCamera());gl.requestRender();}}
+    @Override protected void onResume(){super.onResume();gl.onResume();Sensor s=sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);if(s==null)s=sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);if(s!=null)sensors.registerListener(this,s,SensorManager.SENSOR_DELAY_GAME);gl.queueEvent(()->engine.openCamera());}
+    @Override protected void onPause(){sensors.unregisterListener(this);handler.removeCallbacks(tick);CountDownLatch done=new CountDownLatch(1);gl.queueEvent(()->{try{engine.release();}finally{done.countDown();}});try{done.await(2200,TimeUnit.MILLISECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}gl.onPause();resetRecord(null);super.onPause();}
+    @Override public void onSensorChanged(SensorEvent e){float x=e.values[0],y=e.values[1];if(Math.hypot(x,y)>2.0){float a=(float)Math.atan2(x,y);float delta=(float)Math.atan2(Math.sin(a-roll),Math.cos(a-roll));roll+=delta*.65f;gl.requestRender();}}
+    @Override public void onAccuracyChanged(Sensor s,int a){}
+    Uri saveFile(File file,String mime,boolean movie)throws IOException{ContentValues cv=new ContentValues();cv.put(MediaStore.MediaColumns.DISPLAY_NAME,"Horizon_"+System.currentTimeMillis()+(movie?".mp4":".jpg"));cv.put(MediaStore.MediaColumns.MIME_TYPE,mime);cv.put(MediaStore.MediaColumns.RELATIVE_PATH,(movie?Environment.DIRECTORY_MOVIES:Environment.DIRECTORY_PICTURES)+"/Horizon360");cv.put(MediaStore.MediaColumns.IS_PENDING,1);Uri uri=getContentResolver().insert(movie?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cv);if(uri==null)throw new IOException("MediaStore indisponível");try(InputStream in=new FileInputStream(file);OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IOException("Arquivo indisponível");byte[] buf=new byte[32768];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);}catch(IOException e){getContentResolver().delete(uri,null,null);throw e;}cv.clear();cv.put(MediaStore.MediaColumns.IS_PENDING,0);getContentResolver().update(uri,cv,null,null);return uri;}
+    class Engine implements GLSurfaceView.Renderer{
+        Camera cam;SurfaceTexture texture;int tex,program,w,h,sourceW=1280,sourceH=720,orientation=90;boolean ready,photo,hasFrame;AtomicBoolean fresh=new AtomicBoolean();float[] transform=new float[16];
+        FloatBuffer quad=ByteBuffer.allocateDirect(8*4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        Encoder enc; long lastFrameNs;
+        final String VS="attribute vec2 pos; varying vec2 uv; void main(){gl_Position=vec4(pos,0.,1.);uv=pos*.5+.5;}";
+        final String FS="#extension GL_OES_EGL_image_external : require\nprecision mediump float; varying vec2 uv; uniform samplerExternalOES tex; uniform mat4 st; uniform vec2 src; uniform float aspect; uniform float angle; uniform float scale; void main(){vec2 p=(uv-.5)*vec2(aspect,1.);float c=cos(angle),s=sin(angle);vec2 q=vec2(c*p.x-s*p.y,s*p.x+c*p.y)*scale/src+.5;gl_FragColor=texture2D(tex,(st*vec4(q,0.,1.)).xy);}";
+        int shader(int type,String code){int s=GLES20.glCreateShader(type);GLES20.glShaderSource(s,code);GLES20.glCompileShader(s);int[] ok=new int[1];GLES20.glGetShaderiv(s,GLES20.GL_COMPILE_STATUS,ok,0);if(ok[0]==0)throw new IllegalStateException(GLES20.glGetShaderInfoLog(s));return s;}
+        @Override public void onSurfaceCreated(javax.microedition.khronos.opengles.GL10 unused,javax.microedition.khronos.egl.EGLConfig config){ready=false;hasFrame=false;fresh.set(false);quad.put(new float[]{-1,-1,1,-1,-1,1,1,1}).position(0);int[] t=new int[1];GLES20.glGenTextures(1,t,0);tex=t[0];GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,tex);GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_MIN_FILTER,GLES20.GL_LINEAR);GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_LINEAR);GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_WRAP_S,GLES20.GL_CLAMP_TO_EDGE);GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE);program=GLES20.glCreateProgram();GLES20.glAttachShader(program,shader(GLES20.GL_VERTEX_SHADER,VS));GLES20.glAttachShader(program,shader(GLES20.GL_FRAGMENT_SHADER,FS));GLES20.glLinkProgram(program);texture=new SurfaceTexture(tex);texture.setOnFrameAvailableListener(t2->{fresh.set(true);gl.requestRender();});ready=true;openCamera();}
+        @Override public void onSurfaceChanged(javax.microedition.khronos.opengles.GL10 u,int width,int height){w=width;h=height;}
+        void openCamera(){if(cam!=null||!ready||texture==null||checkSelfPermission("android.permission.CAMERA")!=0)return;try{int id=0;Camera.CameraInfo ci=new Camera.CameraInfo();for(int i=0;i<Camera.getNumberOfCameras();i++){Camera.getCameraInfo(i,ci);if(ci.facing==Camera.CameraInfo.CAMERA_FACING_BACK){id=i;break;}}Camera.getCameraInfo(id,ci);orientation=ci.orientation;cam=Camera.open(id);Camera.Parameters p=cam.getParameters();Camera.Size best=p.getPreviewSize();double score=1e9;for(Camera.Size s:p.getSupportedPreviewSizes()){double a=Math.abs(s.width/(double)s.height-16.0/9)*2000+Math.abs(s.width-1920);if(a<score){score=a;best=s;}}sourceW=best.width;sourceH=best.height;p.setPreviewSize(sourceW,sourceH);if(p.getSupportedFocusModes().contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO))p.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO);cam.setParameters(p);cam.setDisplayOrientation(0);texture.setDefaultBufferSize(sourceW,sourceH);cam.setPreviewTexture(texture);cam.startPreview();}catch(Exception e){if(cam!=null){cam.release();cam=null;}toast("Câmera: "+e.getMessage());}}
+        void focus(){if(cam!=null)try{cam.autoFocus((success,c)->{});}catch(Exception ignored){}}
+        void draw(int width,int height){GLES20.glViewport(0,0,width,height);GLES20.glClearColor(0,0,0,1);GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);if(!hasFrame)return;float a=width/(float)height;float angle=lock?(float)Math.toRadians(orientation)-roll:0;float c=(float)Math.abs(Math.cos(angle)),s=(float)Math.abs(Math.sin(angle));float scale=lock?(float)(Math.min(sourceW,sourceH)/Math.sqrt(a*a+1))*.99f:Math.min(sourceW/(a*c+s),sourceH/(a*s+c))*.99f;GLES20.glUseProgram(program);GLES20.glActiveTexture(GLES20.GL_TEXTURE0);GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,tex);GLES20.glUniform1i(GLES20.glGetUniformLocation(program,"tex"),0);GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program,"st"),1,false,transform,0);GLES20.glUniform2f(GLES20.glGetUniformLocation(program,"src"),sourceW,sourceH);GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"aspect"),a);GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"angle"),angle);GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"scale"),scale);int pos=GLES20.glGetAttribLocation(program,"pos");quad.position(0);GLES20.glVertexAttribPointer(pos,2,GLES20.GL_FLOAT,false,0,quad);GLES20.glEnableVertexAttribArray(pos);GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4);GLES20.glDisableVertexAttribArray(pos);}
+        @Override public void onDrawFrame(javax.microedition.khronos.opengles.GL10 u){boolean updated=fresh.getAndSet(false);if(updated&&texture!=null){try{texture.updateTexImage();texture.getTransformMatrix(transform);hasFrame=true;}catch(Exception ignored){}}if(w<=0||h<=0)return;draw(w,h);if(photo){photo=false;if(hasFrame)savePhoto();else toast("Aguarde a imagem da câmera.");}if(enc!=null&&updated&&hasFrame){long now=System.nanoTime();if(now-lastFrameNs>=32000000){try{enc.frame(now);lastFrameNs=now;}catch(Exception e){stopVideo();resetRecord("Falha de gravação: "+e.getMessage());}}}}
+        void savePhoto(){try{ByteBuffer pixels=ByteBuffer.allocateDirect(w*h*4).order(ByteOrder.nativeOrder());GLES20.glReadPixels(0,0,w,h,GLES20.GL_RGBA,GLES20.GL_UNSIGNED_BYTE,pixels);pixels.position(0);Bitmap b=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);b.copyPixelsFromBuffer(pixels);Matrix m=new Matrix();m.preScale(1,-1);Bitmap flipped=Bitmap.createBitmap(b,0,0,w,h,m,false);new Thread(()->{File f=null;try{f=File.createTempFile("photo",".jpg",getCacheDir());try(OutputStream out=new FileOutputStream(f)){flipped.compress(Bitmap.CompressFormat.JPEG,95,out);}lastMedia=saveFile(f,"image/jpeg",false);toast("Foto salva");}catch(Exception e){toast("Foto: "+e.getMessage());}finally{if(f!=null)f.delete();flipped.recycle();b.recycle();}}).start();}catch(Exception e){toast("Foto: "+e.getMessage());}}
+        void startVideo(){if(enc!=null)return;if(!hasFrame){resetRecord("Aguarde a câmera");return;}try{enc=new Encoder();enc.start();lastFrameNs=0;}catch(Exception e){if(enc!=null)enc.close();enc=null;resetRecord("Vídeo: "+e.getMessage());}}
+        void stopVideo(){Encoder e=enc;enc=null;if(e==null)return;try{e.finish();File f=e.file;new Thread(()->{try{lastMedia=saveFile(f,"video/mp4",true);toast("Vídeo salvo na galeria");}catch(Exception err){toast("Vídeo: "+err.getMessage());}finally{f.delete();}}).start();}catch(Exception err){toast("Vídeo: "+err.getMessage());if(e.file!=null)e.file.delete();}finally{e.close();}}
+        void release(){stopVideo();ready=false;if(cam!=null){cam.stopPreview();cam.release();cam=null;}if(texture!=null){texture.release();texture=null;}}
+        class Encoder{
+            MediaCodec codec;MediaMuxer mux;Surface input;File file;EGLDisplay display;EGLContext context;EGLSurface surface;int track=-1;boolean muxStarted;long firstNs=-1;
+            void start()throws Exception{file=File.createTempFile("horizon",".mp4",getCacheDir());MediaFormat f=MediaFormat.createVideoFormat("video/avc",1280,720);f.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);f.setInteger(MediaFormat.KEY_BIT_RATE,6000000);f.setInteger(MediaFormat.KEY_FRAME_RATE,30);f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);codec=MediaCodec.createEncoderByType("video/avc");codec.configure(f,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);input=codec.createInputSurface();codec.start();mux=new MediaMuxer(file.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);display=EGL14.eglGetCurrentDisplay();context=EGL14.eglGetCurrentContext();int[] id=new int[1];EGL14.eglQueryContext(display,context,EGL14.EGL_CONFIG_ID,id,0);EGLConfig[] configs=new EGLConfig[1];int[] n=new int[1];if(!EGL14.eglChooseConfig(display,new int[]{EGL14.EGL_CONFIG_ID,id[0],EGL14.EGL_NONE},0,configs,0,1,n,0)||n[0]<1)throw new IOException("EGL config");surface=EGL14.eglCreateWindowSurface(display,configs[0],input,new int[]{EGL14.EGL_NONE},0);if(surface==EGL14.EGL_NO_SURFACE)throw new IOException("EGL surface");}
+            void frame(long now)throws Exception{drain(false);EGLSurface oldDraw=EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW),oldRead=EGL14.eglGetCurrentSurface(EGL14.EGL_READ);if(!EGL14.eglMakeCurrent(display,surface,surface,context))throw new IOException("EGL encoder context");try{draw(1280,720);if(firstNs<0)firstNs=now;EGLExt.eglPresentationTimeANDROID(display,surface,now-firstNs);if(!EGL14.eglSwapBuffers(display,surface))throw new IOException("Encoder buffer");}finally{EGL14.eglMakeCurrent(display,oldDraw,oldRead,context);GLES20.glViewport(0,0,w,h);}drain(false);}
+            void drain(boolean end)throws Exception{MediaCodec.BufferInfo bi=new MediaCodec.BufferInfo();long limit=SystemClock.elapsedRealtime()+2200;while(true){int i=codec.dequeueOutputBuffer(bi,end?10000:0);if(i==MediaCodec.INFO_TRY_AGAIN_LATER){if(!end)return;if(SystemClock.elapsedRealtime()>limit)throw new IOException("Encoder timeout");}else if(i==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){if(muxStarted)throw new IOException("Formato alterado");track=mux.addTrack(codec.getOutputFormat());mux.start();muxStarted=true;}else if(i>=0){ByteBuffer b=codec.getOutputBuffer(i);if(b!=null&&bi.size>0&&(bi.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0&&muxStarted){b.position(bi.offset);b.limit(bi.offset+bi.size);mux.writeSampleData(track,b,bi);}codec.releaseOutputBuffer(i,false);if((bi.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)return;}}}
+            void finish()throws Exception{codec.signalEndOfInputStream();drain(true);if(!muxStarted)throw new IOException("Nenhum quadro gravado");mux.stop();muxStarted=false;mux.release();mux=null;}
+            void close(){if(surface!=null&&surface!=EGL14.EGL_NO_SURFACE)EGL14.eglDestroySurface(display,surface);if(input!=null)input.release();if(codec!=null){try{codec.stop();}catch(Exception ignored){}codec.release();}if(mux!=null){try{if(muxStarted)mux.stop();}catch(Exception ignored){}mux.release();}}
+        }
+    }
 }
