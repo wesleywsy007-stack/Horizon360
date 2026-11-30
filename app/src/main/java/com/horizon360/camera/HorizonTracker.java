@@ -32,6 +32,20 @@ final class HorizonTracker {
         if(!valid)return;
         time[head]=t;angle[head]=current;head=(head+1)%N;size=Math.min(N,size+1);
     }
+    /** Symmetric, velocity-adaptive local filter: never samples unobserved future data.
+     * Correction is bounded to preserve true fast roll. */
+    synchronized float precisionAt(long t){
+        float mid=at(t);if(size<5)return mid;
+        long latest=time[(head-1+N)%N];
+        if(latest<t+12000000L)return mid;
+        double velocity=Math.abs(wrap(at(t+10000000L)-at(t-10000000L)))/.020;
+        long window=(long)(12000000L/(1.0+velocity*1.5));
+        if(window<3000000L)return mid;
+        double a=wrap(at(t-window)-mid),b=wrap(at(t+window)-mid);
+        double correction=.25*(a+b);
+        double max=Math.toRadians(.35);
+        return (float)wrap(mid+Math.max(-max,Math.min(max,correction)));
+    }
     synchronized float at(long t){
         if(size==0)return 0;
         int newest=(head-1+N)%N;
