@@ -1,5 +1,5 @@
 plugins { id 'com.android.application' version '8.7.3' }
 android { namespace 'com.horizon360.camera'; compileSdk 35
- defaultConfig { applicationId 'com.horizon360.camera'; minSdk 29; targetSdk 34; versionCode 13; versionName '0.9' }
+ defaultConfig { applicationId 'com.horizon360.camera'; minSdk 29; targetSdk 34; versionCode 14; versionName '1.0-beta' }
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
